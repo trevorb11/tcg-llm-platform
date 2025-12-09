@@ -1,6 +1,6 @@
 import os
-from flask import Flask, jsonify, render_template_string
-from app.models import db, Contact, Segment, Campaign, User
+from flask import Flask, jsonify, render_template_string, request
+from app.models import db, Contact, Segment, Campaign, User, Firmographic
 
 app = Flask(__name__)
 
@@ -258,6 +258,72 @@ def get_campaigns():
             'campaigns': [c.to_dict() for c in campaigns],
             'total': Campaign.query.count()
         })
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/api/enrichment/criteria')
+def get_enrichment_criteria():
+    from app.services.enrichment import get_enrichment_criteria
+    return jsonify(get_enrichment_criteria())
+
+@app.route('/api/enrichment/status')
+def get_enrichment_status():
+    try:
+        total = Contact.query.count()
+        enriched = Firmographic.query.distinct(Firmographic.contact_id).count()
+        pending = Contact.query.filter_by(enrichment_status='pending').count()
+        return jsonify({
+            'total_contacts': total,
+            'enriched': enriched,
+            'pending': pending,
+            'enrichment_rate': round(enriched / total * 100, 2) if total > 0 else 0,
+            'perplexity_configured': bool(os.environ.get('PERPLEXITY_API_KEY'))
+        })
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/api/enrichment/enrich', methods=['POST'])
+def enrich_contacts():
+    from app.services.enrichment import enrich_batch
+    
+    if not os.environ.get('PERPLEXITY_API_KEY'):
+        return jsonify({'error': 'PERPLEXITY_API_KEY not configured'}), 400
+    
+    try:
+        data = request.get_json() or {}
+        limit = min(data.get('limit', 10), 50)
+        
+        contacts = Contact.query.filter(
+            Contact.company_name.isnot(None),
+            Contact.is_deleted == False
+        ).outerjoin(Firmographic).filter(
+            Firmographic.id.is_(None)
+        ).limit(limit).all()
+        
+        if not contacts:
+            return jsonify({'message': 'No contacts to enrich', 'processed': 0})
+        
+        results = enrich_batch(contacts, db, delay_between_calls=1.5)
+        return jsonify(results)
+        
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/api/enrichment/contact/<contact_id>', methods=['POST'])
+def enrich_single_contact(contact_id):
+    from app.services.enrichment import enrich_contact
+    
+    if not os.environ.get('PERPLEXITY_API_KEY'):
+        return jsonify({'error': 'PERPLEXITY_API_KEY not configured'}), 400
+    
+    try:
+        contact = Contact.query.get(contact_id)
+        if not contact:
+            return jsonify({'error': 'Contact not found'}), 404
+        
+        result = enrich_contact(contact, db)
+        return jsonify(result)
+        
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 

@@ -1,6 +1,7 @@
 modules = ["python-3.12"]
 [agent]
 expertMode = true
+integrations = ["perplexity_v0:1.0.0"]
 
 [nix]
 channel = "stable-25_05"
@@ -32,6 +33,10 @@ outputType = "webview"
 [[ports]]
 localPort = 5000
 externalPort = 80
+
+[[ports]]
+localPort = 37943
+externalPort = 3000
 
 [deployment]
 deploymentTarget = "autoscale"
