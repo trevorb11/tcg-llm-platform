@@ -19,7 +19,7 @@ def call_perplexity(prompt, system_prompt="Be precise and concise. Return only f
     }
     
     payload = {
-        "model": "llama-3.1-sonar-small-128k-online",
+        "model": "sonar",
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": prompt}
@@ -27,8 +27,7 @@ def call_perplexity(prompt, system_prompt="Be precise and concise. Return only f
         "temperature": 0.2,
         "top_p": 0.9,
         "return_images": False,
-        "return_related_questions": False,
-        "stream": False
+        "return_related_questions": False
     }
     
     response = requests.post(PERPLEXITY_API_URL, headers=headers, json=payload, timeout=60)
