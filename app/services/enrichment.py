@@ -86,6 +86,14 @@ def parse_enrichment_response(response_text):
         pass
     return None
 
+def truncate_field(value, max_length):
+    """Truncate a string value to fit database column constraints"""
+    if value is None:
+        return None
+    if isinstance(value, str) and len(value) > max_length:
+        return value[:max_length-3] + "..."
+    return value
+
 def enrich_contact(contact, db):
     """Enrich a single contact using Perplexity web research"""
     from app.models import Firmographic, EnrichmentJob
@@ -100,13 +108,13 @@ def enrich_contact(contact, db):
             firmographic = Firmographic(
                 contact_id=contact.id,
                 data_source="perplexity_web_research",
-                legal_name=parsed_data.get("legal_name"),
+                legal_name=truncate_field(parsed_data.get("legal_name"), 200),
                 year_founded=parsed_data.get("year_founded"),
                 employee_count=parsed_data.get("employee_count"),
-                revenue_range=parsed_data.get("revenue_range"),
-                primary_industry=parsed_data.get("primary_industry"),
-                ownership_type=parsed_data.get("business_type"),
-                linkedin_url=parsed_data.get("linkedin_url"),
+                revenue_range=truncate_field(parsed_data.get("revenue_range"), 50),
+                primary_industry=truncate_field(parsed_data.get("primary_industry"), 100),
+                ownership_type=truncate_field(parsed_data.get("business_type"), 50),
+                linkedin_url=truncate_field(parsed_data.get("linkedin_url"), 255),
                 headquarters_address={
                     "city": parsed_data.get("headquarters_city"),
                     "state": parsed_data.get("headquarters_state")
@@ -142,8 +150,12 @@ def enrich_contact(contact, db):
             }
             
     except Exception as e:
-        contact.enrichment_status = 'failed'
-        db.session.commit()
+        db.session.rollback()
+        try:
+            contact.enrichment_status = 'failed'
+            db.session.commit()
+        except:
+            db.session.rollback()
         return {
             "success": False,
             "contact_id": str(contact.id),
