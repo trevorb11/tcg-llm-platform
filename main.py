@@ -1,6 +1,17 @@
 import os
+import threading
+import time
 from flask import Flask, jsonify, render_template_string, request
 from app.models import db, Contact, Segment, Campaign, User, Firmographic
+
+enrichment_status = {
+    'running': False,
+    'total_processed': 0,
+    'total_successful': 0,
+    'total_failed': 0,
+    'batches_completed': 0,
+    'stop_requested': False
+}
 
 app = Flask(__name__)
 
@@ -326,6 +337,95 @@ def enrich_single_contact(contact_id):
         
     except Exception as e:
         return jsonify({'error': str(e)}), 500
+
+def run_auto_enrichment(batch_size, max_batches, delay_between_batches):
+    """Background worker for auto-enrichment"""
+    from app.services.enrichment import enrich_batch
+    global enrichment_status
+    
+    with app.app_context():
+        enrichment_status['running'] = True
+        enrichment_status['stop_requested'] = False
+        enrichment_status['total_processed'] = 0
+        enrichment_status['total_successful'] = 0
+        enrichment_status['total_failed'] = 0
+        enrichment_status['batches_completed'] = 0
+        
+        batch_num = 0
+        while batch_num < max_batches:
+            if enrichment_status['stop_requested']:
+                print(f"Auto-enrichment stopped by user after {batch_num} batches")
+                break
+            
+            contacts = Contact.query.filter(
+                Contact.company_name.isnot(None),
+                Contact.is_deleted == False
+            ).outerjoin(Firmographic).filter(
+                Firmographic.id.is_(None)
+            ).limit(batch_size).all()
+            
+            if not contacts:
+                print("No more contacts to enrich")
+                break
+            
+            print(f"Auto-enrichment batch {batch_num + 1}/{max_batches}: processing {len(contacts)} contacts")
+            results = enrich_batch(contacts, db, delay_between_calls=1.5)
+            
+            enrichment_status['total_processed'] += results['total_processed']
+            enrichment_status['total_successful'] += results['successful']
+            enrichment_status['total_failed'] += results['failed']
+            enrichment_status['batches_completed'] += 1
+            batch_num += 1
+            
+            if batch_num < max_batches and not enrichment_status['stop_requested']:
+                print(f"Waiting {delay_between_batches}s before next batch...")
+                time.sleep(delay_between_batches)
+        
+        enrichment_status['running'] = False
+        print(f"Auto-enrichment complete: {enrichment_status['total_successful']} successful, {enrichment_status['total_failed']} failed")
+
+@app.route('/api/enrichment/auto/start', methods=['POST'])
+def start_auto_enrichment():
+    global enrichment_status
+    
+    if not os.environ.get('PERPLEXITY_API_KEY'):
+        return jsonify({'error': 'PERPLEXITY_API_KEY not configured'}), 400
+    
+    if enrichment_status['running']:
+        return jsonify({'error': 'Auto-enrichment already running', 'status': enrichment_status}), 400
+    
+    data = request.get_json() or {}
+    batch_size = min(data.get('batch_size', 50), 50)
+    max_batches = min(data.get('max_batches', 10), 100)
+    delay_between_batches = data.get('delay_between_batches', 5)
+    
+    thread = threading.Thread(
+        target=run_auto_enrichment,
+        args=(batch_size, max_batches, delay_between_batches)
+    )
+    thread.daemon = True
+    thread.start()
+    
+    return jsonify({
+        'message': 'Auto-enrichment started',
+        'batch_size': batch_size,
+        'max_batches': max_batches,
+        'estimated_contacts': batch_size * max_batches
+    })
+
+@app.route('/api/enrichment/auto/stop', methods=['POST'])
+def stop_auto_enrichment():
+    global enrichment_status
+    
+    if not enrichment_status['running']:
+        return jsonify({'message': 'Auto-enrichment not running'})
+    
+    enrichment_status['stop_requested'] = True
+    return jsonify({'message': 'Stop requested, will finish current batch'})
+
+@app.route('/api/enrichment/auto/status')
+def get_auto_enrichment_status():
+    return jsonify(enrichment_status)
 
 with app.app_context():
     db.create_all()
