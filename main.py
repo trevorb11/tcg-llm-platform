@@ -1,8 +1,67 @@
 import os
+import sys
 import threading
 import time
+from functools import wraps
 from flask import Flask, jsonify, render_template_string, request
 from app.models import db, Contact, Segment, Campaign, User, Firmographic
+
+
+def validate_config():
+    """Validate required environment variables and print configuration status"""
+    print("\n" + "=" * 60)
+    print("AI-Powered Financing CRM - Configuration Check")
+    print("=" * 60)
+
+    # Required variables
+    required = {
+        'DATABASE_URL': os.environ.get('DATABASE_URL')
+    }
+
+    # Optional enrichment APIs
+    optional_apis = {
+        'PERPLEXITY_API_KEY': os.environ.get('PERPLEXITY_API_KEY'),
+        'GOOGLE_PLACES_API_KEY': os.environ.get('GOOGLE_PLACES_API_KEY'),
+        'NEWS_API_KEY': os.environ.get('NEWS_API_KEY')
+    }
+
+    # Check required
+    missing_required = [k for k, v in required.items() if not v]
+    if missing_required:
+        print("\n[ERROR] Missing required environment variables:")
+        for var in missing_required:
+            print(f"  - {var}")
+        print("\nCopy .env.example to .env and configure required variables.")
+        sys.exit(1)
+
+    print("\n[OK] Required configuration:")
+    print(f"  - DATABASE_URL: configured")
+    print(f"  - SECRET_KEY: {'configured' if os.environ.get('SECRET_KEY') else 'using default (dev only)'}")
+
+    # Check optional APIs
+    print("\n[INFO] Enrichment API status:")
+    configured_count = 0
+    for name, value in optional_apis.items():
+        status = "configured" if value else "not configured"
+        symbol = "[+]" if value else "[-]"
+        print(f"  {symbol} {name}: {status}")
+        if value:
+            configured_count += 1
+
+    # Free APIs that don't need keys
+    print("\n[INFO] Free data sources (no API key required):")
+    print("  [+] USASpending.gov: available")
+    print("  [+] BBB (via web scraping): available")
+
+    print(f"\n[SUMMARY] {configured_count}/3 optional enrichment APIs configured")
+    if configured_count == 0:
+        print("  Note: Configure at least PERPLEXITY_API_KEY for full functionality")
+
+    print("=" * 60 + "\n")
+
+
+# Run configuration validation
+validate_config()
 
 enrichment_status = {
     'running': False,
@@ -20,6 +79,91 @@ app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'dev-secret-key')
 
 db.init_app(app)
+
+
+# =============================================================================
+# API KEY AUTHENTICATION
+# =============================================================================
+
+def get_valid_api_keys():
+    """Get list of valid API keys from environment"""
+    keys_str = os.environ.get('API_KEYS', '')
+    if not keys_str:
+        return []
+    return [k.strip() for k in keys_str.split(',') if k.strip()]
+
+
+def require_api_key(f):
+    """
+    Decorator to require API key authentication for an endpoint.
+
+    API key can be provided via:
+    - Header: X-API-Key
+    - Header: Authorization: Bearer <key>
+    - Query parameter: api_key
+
+    If API_KEYS env var is not set, authentication is disabled (dev mode).
+    """
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        valid_keys = get_valid_api_keys()
+
+        # If no API keys configured, allow all requests (dev mode)
+        if not valid_keys:
+            return f(*args, **kwargs)
+
+        # Check for API key in various locations
+        api_key = None
+
+        # Check X-API-Key header
+        api_key = request.headers.get('X-API-Key')
+
+        # Check Authorization Bearer header
+        if not api_key:
+            auth_header = request.headers.get('Authorization', '')
+            if auth_header.startswith('Bearer '):
+                api_key = auth_header[7:]
+
+        # Check query parameter
+        if not api_key:
+            api_key = request.args.get('api_key')
+
+        # Validate
+        if not api_key or api_key not in valid_keys:
+            return jsonify({
+                'success': False,
+                'error': 'Invalid or missing API key',
+                'message': 'Provide API key via X-API-Key header, Authorization: Bearer header, or api_key query parameter'
+            }), 401
+
+        return f(*args, **kwargs)
+    return decorated_function
+
+
+def optional_api_key(f):
+    """
+    Decorator that checks API key if API_KEYS is configured, but allows
+    unauthenticated access if not configured. Adds 'authenticated' flag to request.
+    """
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        valid_keys = get_valid_api_keys()
+
+        # Check for API key
+        api_key = request.headers.get('X-API-Key')
+        if not api_key:
+            auth_header = request.headers.get('Authorization', '')
+            if auth_header.startswith('Bearer '):
+                api_key = auth_header[7:]
+        if not api_key:
+            api_key = request.args.get('api_key')
+
+        # Set authenticated flag
+        request.authenticated = bool(api_key and api_key in valid_keys)
+
+        return f(*args, **kwargs)
+    return decorated_function
+
 
 @app.route('/')
 def index():
@@ -239,6 +383,20 @@ def health():
         'status': 'healthy',
         'database': db_status,
         'version': '1.0.0'
+    })
+
+
+@app.route('/api/auth/status')
+@optional_api_key
+def auth_status():
+    """Check API authentication status and configuration"""
+    valid_keys = get_valid_api_keys()
+    auth_enabled = len(valid_keys) > 0
+
+    return jsonify({
+        'auth_enabled': auth_enabled,
+        'authenticated': getattr(request, 'authenticated', False),
+        'message': 'API key authentication is enabled' if auth_enabled else 'API key authentication is disabled (dev mode)'
     })
 
 
@@ -1075,6 +1233,110 @@ def mark_as_funded(contact_id):
 
     except Exception as e:
         db.session.rollback()
+        return jsonify({'error': str(e)}), 500
+
+
+# =============================================================================
+# MULTI-SOURCE ENRICHMENT ORCHESTRATOR
+# =============================================================================
+
+@app.route('/api/enrichment/full/<contact_id>', methods=['POST'])
+def full_enrichment_single(contact_id):
+    """
+    Run full enrichment pipeline for a single contact:
+    All configured sources → Scoring → Final grade
+    """
+    from app.services.orchestrator import full_enrichment_pipeline
+
+    try:
+        contact = Contact.query.get(contact_id)
+        if not contact:
+            return jsonify({'error': 'Contact not found'}), 404
+
+        data = request.get_json() or {}
+        sources = data.get('sources')  # Optional: specify which sources
+
+        result = full_enrichment_pipeline(contact, db, sources)
+        return jsonify(result)
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/enrichment/full/batch', methods=['POST'])
+def full_enrichment_batch():
+    """
+    Run full enrichment pipeline for multiple contacts.
+    """
+    from app.services.orchestrator import enrich_batch_all_sources, calculate_scores_after_enrichment
+
+    try:
+        data = request.get_json() or {}
+        limit = min(data.get('limit', 10), 50)
+        sources = data.get('sources')
+
+        # Get contacts that need enrichment
+        contacts = Contact.query.filter(
+            Contact.company_name.isnot(None),
+            Contact.is_deleted == False,
+            Contact.enrichment_status.in_(['pending', 'failed'])
+        ).limit(limit).all()
+
+        if not contacts:
+            return jsonify({'message': 'No contacts need enrichment', 'processed': 0})
+
+        # Run enrichment
+        enrichment_results = enrich_batch_all_sources(contacts, db, sources)
+
+        # Score all enriched contacts
+        scoring_results = []
+        for contact in contacts:
+            try:
+                score_result = calculate_scores_after_enrichment(contact, db)
+                scoring_results.append(score_result)
+            except Exception as e:
+                scoring_results.append({'contact_id': str(contact.id), 'error': str(e)})
+
+        return jsonify({
+            'enrichment': enrichment_results,
+            'scoring': {
+                'total_scored': len(scoring_results),
+                'results': scoring_results[:10]  # Return first 10
+            }
+        })
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/enrichment/pipeline/status')
+def get_pipeline_status():
+    """Get status of the enrichment pipeline and all data sources"""
+    from app.services.orchestrator import get_enrichment_source_status
+
+    try:
+        source_status = get_enrichment_source_status()
+
+        # Get enrichment stats
+        total = Contact.query.filter_by(is_deleted=False).count()
+        complete = Contact.query.filter_by(is_deleted=False, enrichment_status='complete').count()
+        partial = Contact.query.filter_by(is_deleted=False, enrichment_status='partial').count()
+        pending = Contact.query.filter_by(is_deleted=False, enrichment_status='pending').count()
+        failed = Contact.query.filter_by(is_deleted=False, enrichment_status='failed').count()
+
+        return jsonify({
+            'sources': source_status,
+            'enrichment_stats': {
+                'total_contacts': total,
+                'complete': complete,
+                'partial': partial,
+                'pending': pending,
+                'failed': failed,
+                'completion_rate': round((complete + partial) / total * 100, 2) if total > 0 else 0
+            }
+        })
+
+    except Exception as e:
         return jsonify({'error': str(e)}), 500
 
 

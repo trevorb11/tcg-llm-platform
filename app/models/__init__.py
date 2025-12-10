@@ -865,6 +865,18 @@ class SegmentContact(db.Model):
         db.UniqueConstraint('segment_id', 'contact_id', name='uq_segment_contact'),
     )
 
+    def to_dict(self):
+        return {
+            'id': str(self.id),
+            'segment_id': str(self.segment_id),
+            'contact_id': str(self.contact_id),
+            'added_at': self.added_at.isoformat() if self.added_at else None,
+            'added_method': self.added_method,
+            'match_score': float(self.match_score) if self.match_score else None,
+            'ghl_tag_applied': self.ghl_tag_applied,
+            'ghl_tag_applied_at': self.ghl_tag_applied_at.isoformat() if self.ghl_tag_applied_at else None
+        }
+
 
 class Campaign(db.Model):
     """Email/SMS campaigns"""
@@ -1011,6 +1023,25 @@ class CampaignRecipient(db.Model):
     __table_args__ = (
         db.UniqueConstraint('campaign_id', 'contact_id', name='uq_campaign_recipient'),
     )
+
+    def to_dict(self):
+        return {
+            'id': str(self.id),
+            'campaign_id': str(self.campaign_id),
+            'contact_id': str(self.contact_id),
+            'status': self.status,
+            'sent_at': self.sent_at.isoformat() if self.sent_at else None,
+            'delivered_at': self.delivered_at.isoformat() if self.delivered_at else None,
+            'bounce_type': self.bounce_type,
+            'bounce_reason': self.bounce_reason,
+            'first_opened_at': self.first_opened_at.isoformat() if self.first_opened_at else None,
+            'open_count': self.open_count,
+            'first_clicked_at': self.first_clicked_at.isoformat() if self.first_clicked_at else None,
+            'click_count': self.click_count,
+            'clicked_links': self.clicked_links,
+            'replied_at': self.replied_at.isoformat() if self.replied_at else None,
+            'unsubscribed_at': self.unsubscribed_at.isoformat() if self.unsubscribed_at else None
+        }
 
 
 # =============================================================================

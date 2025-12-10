@@ -150,6 +150,7 @@ def enrich_contact_google_places(contact, db):
             data_source="google_places",
             industry_category="general",
             google_rating=Decimal(str(parsed_data["google_rating"])) if parsed_data["google_rating"] else None,
+            google_review_count=parsed_data["total_ratings"],
             raw_industry_data={
                 "place_id": place_result["place_id"],
                 "place_name": parsed_data["place_name"],
@@ -170,6 +171,11 @@ def enrich_contact_google_places(contact, db):
         )
 
         db.session.add(industry_data)
+
+        # Also update contact's website if we found one and contact doesn't have it
+        if parsed_data["website"] and not contact.website:
+            contact.website = parsed_data["website"]
+
         db.session.commit()
 
         return {
