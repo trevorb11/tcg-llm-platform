@@ -234,29 +234,849 @@ def health():
         db_status = 'connected'
     except Exception as e:
         db_status = f'error: {str(e)}'
-    
+
     return jsonify({
         'status': 'healthy',
         'database': db_status,
         'version': '1.0.0'
     })
 
+
+# =============================================================================
+# PROSPECT DASHBOARD - CONTACTS API WITH FILTERING & PAGINATION
+# =============================================================================
+
 @app.route('/api/contacts')
 def get_contacts():
+    """
+    Get contacts with filtering, sorting, and pagination.
+
+    Query Parameters:
+    - page (int): Page number (default: 1)
+    - per_page (int): Results per page (default: 20, max: 100)
+    - sort_by (str): Field to sort by (default: ai_financing_readiness_score)
+    - sort_order (str): asc or desc (default: desc)
+    - min_score (float): Minimum financing readiness score
+    - max_score (float): Maximum financing readiness score
+    - industry (str): Filter by industry
+    - state (str): Filter by state
+    - status (str): Filter by status (new, contacted, qualified, etc.)
+    - enrichment_status (str): Filter by enrichment status
+    - search (str): Search company name, email, or contact name
+    - health_grade (str): Filter by health grade (A, B, C, D, F)
+    """
     try:
-        page = 1
-        per_page = 20
-        contacts = Contact.query.filter_by(is_deleted=False).order_by(
-            Contact.ai_financing_readiness_score.desc().nullslast()
-        ).limit(per_page).all()
+        # Pagination
+        page = request.args.get('page', 1, type=int)
+        per_page = min(request.args.get('per_page', 20, type=int), 100)
+
+        # Sorting
+        sort_by = request.args.get('sort_by', 'ai_financing_readiness_score')
+        sort_order = request.args.get('sort_order', 'desc')
+
+        # Build base query
+        query = Contact.query.filter_by(is_deleted=False)
+
+        # Apply filters
+        min_score = request.args.get('min_score', type=float)
+        max_score = request.args.get('max_score', type=float)
+        industry = request.args.get('industry')
+        state = request.args.get('state')
+        status = request.args.get('status')
+        enrichment_status = request.args.get('enrichment_status')
+        search = request.args.get('search')
+        health_grade = request.args.get('health_grade')
+        portfolio_status = request.args.get('portfolio_status')
+
+        if min_score is not None:
+            query = query.filter(Contact.ai_financing_readiness_score >= min_score)
+        if max_score is not None:
+            query = query.filter(Contact.ai_financing_readiness_score <= max_score)
+        if industry:
+            query = query.filter(Contact.industry.ilike(f'%{industry}%'))
+        if state:
+            query = query.filter(Contact.state == state.upper())
+        if status:
+            query = query.filter(Contact.status == status)
+        if enrichment_status:
+            query = query.filter(Contact.enrichment_status == enrichment_status)
+        if portfolio_status:
+            query = query.filter(Contact.status == portfolio_status)
+        if search:
+            search_term = f'%{search}%'
+            query = query.filter(
+                db.or_(
+                    Contact.company_name.ilike(search_term),
+                    Contact.email.ilike(search_term),
+                    Contact.first_name.ilike(search_term),
+                    Contact.last_name.ilike(search_term)
+                )
+            )
+
+        # Health grade filter (convert letter grade to score range)
+        if health_grade:
+            grade_ranges = {
+                'A': (80, 100),
+                'B': (60, 79.99),
+                'C': (40, 59.99),
+                'D': (20, 39.99),
+                'F': (0, 19.99)
+            }
+            if health_grade.upper() in grade_ranges:
+                min_g, max_g = grade_ranges[health_grade.upper()]
+                query = query.filter(
+                    Contact.ai_financing_readiness_score >= min_g,
+                    Contact.ai_financing_readiness_score <= max_g
+                )
+
+        # Apply sorting
+        sort_column = getattr(Contact, sort_by, Contact.ai_financing_readiness_score)
+        if sort_order == 'desc':
+            query = query.order_by(sort_column.desc().nullslast())
+        else:
+            query = query.order_by(sort_column.asc().nullsfirst())
+
+        # Get total before pagination
+        total = query.count()
+
+        # Apply pagination
+        contacts = query.offset((page - 1) * per_page).limit(per_page).all()
+
+        # Convert to dict with health grade
+        contact_list = []
+        for c in contacts:
+            contact_dict = c.to_dict()
+            # Add health grade based on score
+            score = float(contact_dict.get('ai_financing_readiness_score') or 0)
+            if score >= 80:
+                contact_dict['health_grade'] = 'A'
+            elif score >= 60:
+                contact_dict['health_grade'] = 'B'
+            elif score >= 40:
+                contact_dict['health_grade'] = 'C'
+            elif score >= 20:
+                contact_dict['health_grade'] = 'D'
+            else:
+                contact_dict['health_grade'] = 'F'
+            contact_list.append(contact_dict)
+
         return jsonify({
-            'contacts': [c.to_dict() for c in contacts],
-            'total': Contact.query.filter_by(is_deleted=False).count(),
+            'contacts': contact_list,
+            'total': total,
             'page': page,
-            'per_page': per_page
+            'per_page': per_page,
+            'total_pages': (total + per_page - 1) // per_page,
+            'has_next': page * per_page < total,
+            'has_prev': page > 1
         })
     except Exception as e:
         return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/contacts/<contact_id>')
+def get_contact_detail(contact_id):
+    """Get detailed information for a single contact including all enrichment data"""
+    try:
+        contact = Contact.query.get(contact_id)
+        if not contact:
+            return jsonify({'error': 'Contact not found'}), 404
+
+        result = contact.to_enriched_dict()
+
+        # Add health grade
+        score = float(result.get('ai_financing_readiness_score') or 0)
+        if score >= 80:
+            result['health_grade'] = 'A'
+        elif score >= 60:
+            result['health_grade'] = 'B'
+        elif score >= 40:
+            result['health_grade'] = 'C'
+        elif score >= 20:
+            result['health_grade'] = 'D'
+        else:
+            result['health_grade'] = 'F'
+
+        return jsonify(result)
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/contacts/<contact_id>', methods=['PUT', 'PATCH'])
+def update_contact(contact_id):
+    """Update contact fields (status, assignment, notes, etc.)"""
+    try:
+        contact = Contact.query.get(contact_id)
+        if not contact:
+            return jsonify({'error': 'Contact not found'}), 404
+
+        data = request.get_json() or {}
+
+        # Allowed fields for update
+        allowed_fields = [
+            'status', 'assigned_to', 'industry', 'funding_purpose',
+            'funding_amount_needed', 'lead_source', 'lead_source_detail'
+        ]
+
+        for field in allowed_fields:
+            if field in data:
+                setattr(contact, field, data[field])
+
+        db.session.commit()
+
+        return jsonify({
+            'success': True,
+            'contact': contact.to_dict()
+        })
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/contacts/bulk-update', methods=['POST'])
+def bulk_update_contacts():
+    """Bulk update multiple contacts (status, assignment)"""
+    try:
+        data = request.get_json() or {}
+        contact_ids = data.get('contact_ids', [])
+        updates = data.get('updates', {})
+
+        if not contact_ids:
+            return jsonify({'error': 'No contact IDs provided'}), 400
+
+        allowed_fields = ['status', 'assigned_to']
+
+        updated_count = 0
+        for contact_id in contact_ids:
+            contact = Contact.query.get(contact_id)
+            if contact:
+                for field in allowed_fields:
+                    if field in updates:
+                        setattr(contact, field, updates[field])
+                updated_count += 1
+
+        db.session.commit()
+
+        return jsonify({
+            'success': True,
+            'updated_count': updated_count
+        })
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/contacts/stats')
+def get_contacts_stats():
+    """Get dashboard statistics for contacts"""
+    try:
+        total = Contact.query.filter_by(is_deleted=False).count()
+
+        # Score distribution
+        grade_a = Contact.query.filter(
+            Contact.is_deleted == False,
+            Contact.ai_financing_readiness_score >= 80
+        ).count()
+        grade_b = Contact.query.filter(
+            Contact.is_deleted == False,
+            Contact.ai_financing_readiness_score >= 60,
+            Contact.ai_financing_readiness_score < 80
+        ).count()
+        grade_c = Contact.query.filter(
+            Contact.is_deleted == False,
+            Contact.ai_financing_readiness_score >= 40,
+            Contact.ai_financing_readiness_score < 60
+        ).count()
+        grade_d = Contact.query.filter(
+            Contact.is_deleted == False,
+            Contact.ai_financing_readiness_score >= 20,
+            Contact.ai_financing_readiness_score < 40
+        ).count()
+        grade_f = Contact.query.filter(
+            Contact.is_deleted == False,
+            Contact.ai_financing_readiness_score < 20
+        ).count()
+
+        # Status distribution
+        status_query = db.session.query(
+            Contact.status, db.func.count(Contact.id)
+        ).filter(Contact.is_deleted == False).group_by(Contact.status).all()
+        status_distribution = {s[0] or 'new': s[1] for s in status_query}
+
+        # Enrichment status
+        enriched = Contact.query.filter_by(is_deleted=False, enrichment_status='complete').count()
+        pending = Contact.query.filter_by(is_deleted=False, enrichment_status='pending').count()
+
+        # Top industries
+        industry_query = db.session.query(
+            Contact.industry, db.func.count(Contact.id)
+        ).filter(
+            Contact.is_deleted == False,
+            Contact.industry.isnot(None)
+        ).group_by(Contact.industry).order_by(db.func.count(Contact.id).desc()).limit(10).all()
+        top_industries = [{'industry': i[0], 'count': i[1]} for i in industry_query]
+
+        # Top states
+        state_query = db.session.query(
+            Contact.state, db.func.count(Contact.id)
+        ).filter(
+            Contact.is_deleted == False,
+            Contact.state.isnot(None)
+        ).group_by(Contact.state).order_by(db.func.count(Contact.id).desc()).limit(10).all()
+        top_states = [{'state': s[0], 'count': s[1]} for s in state_query]
+
+        return jsonify({
+            'total_contacts': total,
+            'health_grade_distribution': {
+                'A': grade_a,
+                'B': grade_b,
+                'C': grade_c,
+                'D': grade_d,
+                'F': grade_f
+            },
+            'status_distribution': status_distribution,
+            'enrichment': {
+                'complete': enriched,
+                'pending': pending,
+                'rate': round(enriched / total * 100, 2) if total > 0 else 0
+            },
+            'top_industries': top_industries,
+            'top_states': top_states
+        })
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+# =============================================================================
+# CSV EXPORT TOOLS
+# =============================================================================
+
+@app.route('/api/contacts/export')
+def export_contacts():
+    """
+    Export contacts to CSV with optional filtering.
+
+    Query Parameters: Same as /api/contacts plus:
+    - format (str): Export format (csv, json). Default: csv
+    - fields (str): Comma-separated list of fields to include
+    """
+    import csv
+    import io
+    from flask import Response
+
+    try:
+        # Build query with same filters as get_contacts
+        query = Contact.query.filter_by(is_deleted=False)
+
+        # Apply filters
+        min_score = request.args.get('min_score', type=float)
+        max_score = request.args.get('max_score', type=float)
+        industry = request.args.get('industry')
+        state = request.args.get('state')
+        status = request.args.get('status')
+        enrichment_status = request.args.get('enrichment_status')
+        search = request.args.get('search')
+        health_grade = request.args.get('health_grade')
+        limit = request.args.get('limit', 10000, type=int)
+
+        if min_score is not None:
+            query = query.filter(Contact.ai_financing_readiness_score >= min_score)
+        if max_score is not None:
+            query = query.filter(Contact.ai_financing_readiness_score <= max_score)
+        if industry:
+            query = query.filter(Contact.industry.ilike(f'%{industry}%'))
+        if state:
+            query = query.filter(Contact.state == state.upper())
+        if status:
+            query = query.filter(Contact.status == status)
+        if enrichment_status:
+            query = query.filter(Contact.enrichment_status == enrichment_status)
+        if search:
+            search_term = f'%{search}%'
+            query = query.filter(
+                db.or_(
+                    Contact.company_name.ilike(search_term),
+                    Contact.email.ilike(search_term),
+                    Contact.first_name.ilike(search_term),
+                    Contact.last_name.ilike(search_term)
+                )
+            )
+
+        if health_grade:
+            grade_ranges = {
+                'A': (80, 100), 'B': (60, 79.99), 'C': (40, 59.99),
+                'D': (20, 39.99), 'F': (0, 19.99)
+            }
+            if health_grade.upper() in grade_ranges:
+                min_g, max_g = grade_ranges[health_grade.upper()]
+                query = query.filter(
+                    Contact.ai_financing_readiness_score >= min_g,
+                    Contact.ai_financing_readiness_score <= max_g
+                )
+
+        # Order by score and limit
+        query = query.order_by(Contact.ai_financing_readiness_score.desc().nullslast())
+        contacts = query.limit(min(limit, 50000)).all()
+
+        export_format = request.args.get('format', 'csv')
+
+        if export_format == 'json':
+            contact_list = []
+            for c in contacts:
+                contact_dict = c.to_dict()
+                score = float(contact_dict.get('ai_financing_readiness_score') or 0)
+                if score >= 80:
+                    contact_dict['health_grade'] = 'A'
+                elif score >= 60:
+                    contact_dict['health_grade'] = 'B'
+                elif score >= 40:
+                    contact_dict['health_grade'] = 'C'
+                elif score >= 20:
+                    contact_dict['health_grade'] = 'D'
+                else:
+                    contact_dict['health_grade'] = 'F'
+                contact_list.append(contact_dict)
+            return jsonify({'contacts': contact_list, 'total': len(contact_list)})
+
+        # CSV Export
+        output = io.StringIO()
+        writer = csv.writer(output)
+
+        # Define CSV headers
+        headers = [
+            'ID', 'Company Name', 'First Name', 'Last Name', 'Email', 'Phone',
+            'Industry', 'City', 'State', 'Zip', 'Status', 'Health Grade',
+            'Financing Readiness Score', 'Intent Score', 'Credit Estimate Score',
+            'Revenue Reported', 'Employees Reported', 'Funding Purpose',
+            'Funding Amount Needed', 'Enrichment Status', 'Last Enriched At', 'Created At'
+        ]
+        writer.writerow(headers)
+
+        # Write data rows
+        for c in contacts:
+            score = float(c.ai_financing_readiness_score or 0)
+            if score >= 80:
+                grade = 'A'
+            elif score >= 60:
+                grade = 'B'
+            elif score >= 40:
+                grade = 'C'
+            elif score >= 20:
+                grade = 'D'
+            else:
+                grade = 'F'
+
+            writer.writerow([
+                str(c.id), c.company_name, c.first_name, c.last_name, c.email, c.phone,
+                c.industry, c.city, c.state, c.zip_code, c.status, grade,
+                float(c.ai_financing_readiness_score) if c.ai_financing_readiness_score else '',
+                float(c.ai_intent_score) if c.ai_intent_score else '',
+                float(c.ai_credit_estimate_score) if c.ai_credit_estimate_score else '',
+                c.revenue_reported, c.employees_reported, c.funding_purpose,
+                float(c.funding_amount_needed) if c.funding_amount_needed else '',
+                c.enrichment_status,
+                c.last_enriched_at.isoformat() if c.last_enriched_at else '',
+                c.created_at.isoformat() if c.created_at else ''
+            ])
+
+        output.seek(0)
+        from datetime import datetime
+        filename = f"contacts_export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+
+        return Response(
+            output.getvalue(),
+            mimetype='text/csv',
+            headers={'Content-Disposition': f'attachment; filename={filename}'}
+        )
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+# =============================================================================
+# BATCH IMPORT API
+# =============================================================================
+
+@app.route('/api/contacts/import', methods=['POST'])
+def import_contacts():
+    """
+    Import contacts from CSV or Excel file upload.
+
+    Expects multipart/form-data with:
+    - file: The CSV or Excel file
+    - skip_duplicates (optional): Skip contacts with existing ghl_contact_id
+    """
+    import csv
+    import io
+    from werkzeug.utils import secure_filename
+    import uuid as uuid_module
+
+    try:
+        if 'file' not in request.files:
+            return jsonify({'error': 'No file provided'}), 400
+
+        file = request.files['file']
+        if file.filename == '':
+            return jsonify({'error': 'No file selected'}), 400
+
+        filename = secure_filename(file.filename)
+        skip_duplicates = request.form.get('skip_duplicates', 'true').lower() == 'true'
+
+        # Determine file type
+        if filename.endswith('.csv'):
+            # Parse CSV
+            content = file.read().decode('utf-8')
+            reader = csv.DictReader(io.StringIO(content))
+            rows = list(reader)
+        elif filename.endswith(('.xlsx', '.xls')):
+            # Parse Excel
+            try:
+                import openpyxl
+                workbook = openpyxl.load_workbook(file, read_only=True)
+                sheet = workbook.active
+                rows = []
+                headers = None
+                for row in sheet.iter_rows(values_only=True):
+                    if headers is None:
+                        headers = [str(h).strip() if h else f'col_{i}' for i, h in enumerate(row)]
+                    else:
+                        rows.append(dict(zip(headers, row)))
+            except Exception as e:
+                return jsonify({'error': f'Error reading Excel file: {str(e)}'}), 400
+        else:
+            return jsonify({'error': 'Unsupported file format. Use CSV or Excel (.xlsx)'}), 400
+
+        # Column mapping (flexible to handle different headers)
+        column_map = {
+            'company_name': ['Company Name', 'company_name', 'Company', 'Business Name', 'company'],
+            'first_name': ['First Name', 'first_name', 'FirstName', 'first'],
+            'last_name': ['Last Name', 'last_name', 'LastName', 'last'],
+            'email': ['Email', 'email', 'Email Address', 'email_address'],
+            'phone': ['Phone', 'phone', 'Phone Number', 'phone_number'],
+            'industry': ['Industry', 'industry', 'Business Type'],
+            'city': ['City', 'city'],
+            'state': ['State', 'state', 'State/Province'],
+            'zip_code': ['Zip', 'zip_code', 'Zip Code', 'Postal Code', 'zip'],
+            'revenue_reported': ['Revenue', 'revenue_reported', 'Annual Revenue', 'annual_revenue'],
+            'employees_reported': ['Employees', 'employees_reported', 'Employee Count'],
+            'funding_purpose': ['Funding Purpose', 'funding_purpose'],
+            'funding_amount_needed': ['Funding Amount', 'funding_amount_needed', 'Amount Needed'],
+            'ghl_contact_id': ['GHL Contact ID', 'ghl_contact_id', 'Contact ID', 'contact_id'],
+            'ai_financing_readiness_score': ['Priority Score', 'ai_financing_readiness_score', 'Score', 'Health Score'],
+            'ai_intent_score': ['Intent Score', 'ai_intent_score', 'Funding Intent Score'],
+            'status': ['Status', 'status'],
+            'lead_source': ['Lead Source', 'lead_source', 'Source']
+        }
+
+        def get_value(row, field_names):
+            for name in field_names:
+                if name in row and row[name]:
+                    return str(row[name]).strip() if row[name] else None
+            return None
+
+        def parse_decimal(value):
+            if value is None:
+                return None
+            try:
+                cleaned = str(value).replace('$', '').replace(',', '').strip()
+                return float(cleaned) if cleaned else None
+            except:
+                return None
+
+        # Process rows
+        imported = 0
+        skipped = 0
+        errors = []
+        batch_id = uuid_module.uuid4()
+
+        for i, row in enumerate(rows):
+            try:
+                ghl_id = get_value(row, column_map['ghl_contact_id'])
+
+                # Check for duplicates
+                if skip_duplicates and ghl_id:
+                    existing = Contact.query.filter_by(ghl_contact_id=ghl_id).first()
+                    if existing:
+                        skipped += 1
+                        continue
+
+                contact = Contact(
+                    ghl_contact_id=ghl_id,
+                    company_name=get_value(row, column_map['company_name']),
+                    first_name=get_value(row, column_map['first_name']),
+                    last_name=get_value(row, column_map['last_name']),
+                    email=get_value(row, column_map['email']),
+                    phone=get_value(row, column_map['phone']),
+                    industry=get_value(row, column_map['industry']),
+                    city=get_value(row, column_map['city']),
+                    state=get_value(row, column_map['state']),
+                    zip_code=get_value(row, column_map['zip_code']),
+                    revenue_reported=get_value(row, column_map['revenue_reported']),
+                    employees_reported=get_value(row, column_map['employees_reported']),
+                    funding_purpose=get_value(row, column_map['funding_purpose']),
+                    funding_amount_needed=parse_decimal(get_value(row, column_map['funding_amount_needed'])),
+                    ai_financing_readiness_score=parse_decimal(get_value(row, column_map['ai_financing_readiness_score'])),
+                    ai_intent_score=parse_decimal(get_value(row, column_map['ai_intent_score'])),
+                    status=get_value(row, column_map['status']) or 'new',
+                    lead_source=get_value(row, column_map['lead_source']),
+                    upload_batch_id=batch_id,
+                    enrichment_status='pending'
+                )
+
+                db.session.add(contact)
+                imported += 1
+
+                # Commit in batches
+                if imported % 500 == 0:
+                    db.session.commit()
+
+            except Exception as e:
+                errors.append({'row': i + 2, 'error': str(e)})
+
+        # Final commit
+        db.session.commit()
+
+        return jsonify({
+            'success': True,
+            'imported': imported,
+            'skipped': skipped,
+            'errors': errors[:100],  # Return first 100 errors
+            'total_errors': len(errors),
+            'batch_id': str(batch_id)
+        })
+
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'error': str(e)}), 500
+
+
+# =============================================================================
+# HEALTH SCORING SERVICE
+# =============================================================================
+
+@app.route('/api/scoring/calculate/<contact_id>', methods=['POST'])
+def calculate_contact_score(contact_id):
+    """Calculate or recalculate health score for a single contact"""
+    from app.services.scoring import calculate_health_score
+
+    try:
+        contact = Contact.query.get(contact_id)
+        if not contact:
+            return jsonify({'error': 'Contact not found'}), 404
+
+        result = calculate_health_score(contact, db)
+        return jsonify(result)
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/scoring/batch', methods=['POST'])
+def batch_calculate_scores():
+    """Batch calculate health scores for multiple contacts"""
+    from app.services.scoring import calculate_health_score
+
+    try:
+        data = request.get_json() or {}
+        limit = min(data.get('limit', 100), 500)
+
+        # Get contacts that need scoring (no score or outdated)
+        contacts = Contact.query.filter(
+            Contact.is_deleted == False,
+            Contact.company_name.isnot(None)
+        ).filter(
+            db.or_(
+                Contact.ai_financing_readiness_score.is_(None),
+                Contact.ai_financing_readiness_score == 0
+            )
+        ).limit(limit).all()
+
+        if not contacts:
+            return jsonify({'message': 'No contacts need scoring', 'processed': 0})
+
+        results = []
+        successful = 0
+        failed = 0
+
+        for contact in contacts:
+            try:
+                result = calculate_health_score(contact, db)
+                results.append(result)
+                if result.get('success'):
+                    successful += 1
+                else:
+                    failed += 1
+            except Exception as e:
+                failed += 1
+                results.append({'contact_id': str(contact.id), 'error': str(e)})
+
+        return jsonify({
+            'total_processed': len(contacts),
+            'successful': successful,
+            'failed': failed,
+            'results': results[:20]  # Return first 20 for brevity
+        })
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/scoring/formula')
+def get_scoring_formula():
+    """Get the current scoring formula breakdown"""
+    return jsonify({
+        'formula': {
+            'base_score': 50,
+            'components': {
+                'firmographics': {
+                    'weight': 25,
+                    'factors': ['revenue', 'employee_count', 'years_in_business', 'growth_indicators']
+                },
+                'ucc_analysis': {
+                    'weight': 20,
+                    'factors': ['filing_history', 'lender_diversity', 'recent_activity']
+                },
+                'credit_signals': {
+                    'weight': 15,
+                    'factors': ['payment_history', 'public_records', 'trade_lines']
+                },
+                'intent_signals': {
+                    'weight': 15,
+                    'factors': ['financing_research', 'engagement_level', 'timing']
+                },
+                'trigger_events': {
+                    'weight': 10,
+                    'factors': ['news_events', 'contracts', 'expansion_signals']
+                },
+                'ratings': {
+                    'weight': 5,
+                    'factors': ['google_rating', 'bbb_rating', 'review_count']
+                }
+            }
+        },
+        'grade_thresholds': {
+            'A': '80-100',
+            'B': '60-79',
+            'C': '40-59',
+            'D': '20-39',
+            'F': '0-19'
+        }
+    })
+
+
+# =============================================================================
+# PORTFOLIO TRACKING
+# =============================================================================
+
+@app.route('/api/portfolio')
+def get_portfolio():
+    """
+    Get funded/portfolio companies.
+    Filter contacts with status = 'funded' or specific portfolio statuses.
+    """
+    try:
+        page = request.args.get('page', 1, type=int)
+        per_page = min(request.args.get('per_page', 20, type=int), 100)
+
+        # Portfolio statuses
+        portfolio_statuses = ['funded', 'portfolio', 'closed_won', 'active_client']
+
+        query = Contact.query.filter(
+            Contact.is_deleted == False,
+            Contact.status.in_(portfolio_statuses)
+        ).order_by(Contact.updated_at.desc())
+
+        total = query.count()
+        contacts = query.offset((page - 1) * per_page).limit(per_page).all()
+
+        return jsonify({
+            'portfolio': [c.to_dict() for c in contacts],
+            'total': total,
+            'page': page,
+            'per_page': per_page,
+            'total_pages': (total + per_page - 1) // per_page
+        })
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/portfolio/stats')
+def get_portfolio_stats():
+    """Get portfolio statistics"""
+    try:
+        portfolio_statuses = ['funded', 'portfolio', 'closed_won', 'active_client']
+
+        total_funded = Contact.query.filter(
+            Contact.is_deleted == False,
+            Contact.status.in_(portfolio_statuses)
+        ).count()
+
+        # Total funding deployed (from funding_amount_needed for funded contacts)
+        total_funding = db.session.query(
+            db.func.sum(Contact.funding_amount_needed)
+        ).filter(
+            Contact.is_deleted == False,
+            Contact.status.in_(portfolio_statuses)
+        ).scalar() or 0
+
+        # Industry breakdown
+        industry_query = db.session.query(
+            Contact.industry, db.func.count(Contact.id)
+        ).filter(
+            Contact.is_deleted == False,
+            Contact.status.in_(portfolio_statuses),
+            Contact.industry.isnot(None)
+        ).group_by(Contact.industry).all()
+        industries = [{'industry': i[0], 'count': i[1]} for i in industry_query]
+
+        # State breakdown
+        state_query = db.session.query(
+            Contact.state, db.func.count(Contact.id)
+        ).filter(
+            Contact.is_deleted == False,
+            Contact.status.in_(portfolio_statuses),
+            Contact.state.isnot(None)
+        ).group_by(Contact.state).all()
+        states = [{'state': s[0], 'count': s[1]} for s in state_query]
+
+        return jsonify({
+            'total_funded_companies': total_funded,
+            'total_funding_deployed': float(total_funding),
+            'by_industry': industries,
+            'by_state': states
+        })
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/portfolio/<contact_id>/fund', methods=['POST'])
+def mark_as_funded(contact_id):
+    """Mark a contact as funded and add to portfolio"""
+    try:
+        contact = Contact.query.get(contact_id)
+        if not contact:
+            return jsonify({'error': 'Contact not found'}), 404
+
+        data = request.get_json() or {}
+
+        contact.status = 'funded'
+        if data.get('funding_amount'):
+            contact.funding_amount_needed = data['funding_amount']
+        if data.get('funding_purpose'):
+            contact.funding_purpose = data['funding_purpose']
+
+        db.session.commit()
+
+        return jsonify({
+            'success': True,
+            'contact': contact.to_dict()
+        })
+
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'error': str(e)}), 500
+
 
 @app.route('/api/segments')
 def get_segments():
