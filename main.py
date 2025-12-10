@@ -195,6 +195,14 @@ def index():
                     <div class="endpoint">GET /api/contacts</div>
                     <div class="endpoint">GET /api/segments</div>
                     <div class="endpoint">GET /api/campaigns</div>
+                    <div class="endpoint">GET /api/enrichment/sources</div>
+                </div>
+                <h3 style="margin-top: 24px; color: #a855f7;">Enrichment Sources</h3>
+                <div class="api-endpoints">
+                    <div class="endpoint">POST /api/enrichment/google-places/enrich</div>
+                    <div class="endpoint">POST /api/enrichment/news/enrich</div>
+                    <div class="endpoint">POST /api/enrichment/government-contracts/enrich</div>
+                    <div class="endpoint">POST /api/enrichment/bbb/enrich</div>
                 </div>
             </div>
         </div>
@@ -426,6 +434,297 @@ def stop_auto_enrichment():
 @app.route('/api/enrichment/auto/status')
 def get_auto_enrichment_status():
     return jsonify(enrichment_status)
+
+
+# =============================================================================
+# GOOGLE PLACES API ENRICHMENT
+# =============================================================================
+
+@app.route('/api/enrichment/google-places/enrich', methods=['POST'])
+def enrich_google_places():
+    """Enrich contacts with Google Places data (ratings, reviews)"""
+    from app.services.google_places import enrich_batch_google_places
+
+    if not os.environ.get('GOOGLE_PLACES_API_KEY'):
+        return jsonify({'error': 'GOOGLE_PLACES_API_KEY not configured'}), 400
+
+    try:
+        data = request.get_json() or {}
+        limit = min(data.get('limit', 10), 50)
+
+        contacts = Contact.query.filter(
+            Contact.company_name.isnot(None),
+            Contact.is_deleted == False
+        ).limit(limit).all()
+
+        if not contacts:
+            return jsonify({'message': 'No contacts to enrich', 'processed': 0})
+
+        results = enrich_batch_google_places(contacts, db, delay_between_calls=0.5)
+        return jsonify(results)
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/enrichment/google-places/contact/<contact_id>', methods=['POST'])
+def enrich_single_google_places(contact_id):
+    """Enrich a single contact with Google Places data"""
+    from app.services.google_places import enrich_contact_google_places
+
+    if not os.environ.get('GOOGLE_PLACES_API_KEY'):
+        return jsonify({'error': 'GOOGLE_PLACES_API_KEY not configured'}), 400
+
+    try:
+        contact = Contact.query.get(contact_id)
+        if not contact:
+            return jsonify({'error': 'Contact not found'}), 404
+
+        result = enrich_contact_google_places(contact, db)
+        return jsonify(result)
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+# =============================================================================
+# NEWS API ENRICHMENT
+# =============================================================================
+
+@app.route('/api/enrichment/news/enrich', methods=['POST'])
+def enrich_news():
+    """Enrich contacts with news mentions from NewsAPI"""
+    from app.services.news_api import enrich_batch_news
+
+    if not os.environ.get('NEWS_API_KEY'):
+        return jsonify({'error': 'NEWS_API_KEY not configured'}), 400
+
+    try:
+        data = request.get_json() or {}
+        limit = min(data.get('limit', 10), 50)
+        days_back = data.get('days_back', 30)
+
+        contacts = Contact.query.filter(
+            Contact.company_name.isnot(None),
+            Contact.is_deleted == False
+        ).limit(limit).all()
+
+        if not contacts:
+            return jsonify({'message': 'No contacts to enrich', 'processed': 0})
+
+        results = enrich_batch_news(contacts, db, days_back=days_back, delay_between_calls=1.0)
+        return jsonify(results)
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/enrichment/news/contact/<contact_id>', methods=['POST'])
+def enrich_single_news(contact_id):
+    """Enrich a single contact with news mentions"""
+    from app.services.news_api import enrich_contact_news
+
+    if not os.environ.get('NEWS_API_KEY'):
+        return jsonify({'error': 'NEWS_API_KEY not configured'}), 400
+
+    try:
+        contact = Contact.query.get(contact_id)
+        if not contact:
+            return jsonify({'error': 'Contact not found'}), 404
+
+        data = request.get_json() or {}
+        days_back = data.get('days_back', 30)
+
+        result = enrich_contact_news(contact, db, days_back=days_back)
+        return jsonify(result)
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/enrichment/news/summary/<contact_id>')
+def get_news_summary(contact_id):
+    """Get news summary for a contact"""
+    from app.services.news_api import get_news_summary as news_summary
+
+    try:
+        summary = news_summary(contact_id, db)
+        if not summary:
+            return jsonify({'message': 'No news data found for this contact'})
+        return jsonify(summary)
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+# =============================================================================
+# USA SPENDING (GOVERNMENT CONTRACTS) ENRICHMENT
+# =============================================================================
+
+@app.route('/api/enrichment/government-contracts/enrich', methods=['POST'])
+def enrich_government_contracts():
+    """Enrich contacts with federal government contract data from USASpending.gov"""
+    from app.services.usa_spending import enrich_batch_usa_spending
+
+    try:
+        data = request.get_json() or {}
+        limit = min(data.get('limit', 10), 50)
+
+        contacts = Contact.query.filter(
+            Contact.company_name.isnot(None),
+            Contact.is_deleted == False
+        ).limit(limit).all()
+
+        if not contacts:
+            return jsonify({'message': 'No contacts to enrich', 'processed': 0})
+
+        results = enrich_batch_usa_spending(contacts, db, delay_between_calls=1.0)
+        return jsonify(results)
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/enrichment/government-contracts/contact/<contact_id>', methods=['POST'])
+def enrich_single_government_contracts(contact_id):
+    """Enrich a single contact with government contract data"""
+    from app.services.usa_spending import enrich_contact_usa_spending
+
+    try:
+        contact = Contact.query.get(contact_id)
+        if not contact:
+            return jsonify({'error': 'Contact not found'}), 404
+
+        result = enrich_contact_usa_spending(contact, db)
+        return jsonify(result)
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/enrichment/government-contracts/summary/<contact_id>')
+def get_government_contracts_summary(contact_id):
+    """Get government contracts summary for a contact"""
+    from app.services.usa_spending import get_government_contract_summary
+
+    try:
+        summary = get_government_contract_summary(contact_id, db)
+        if not summary:
+            return jsonify({'message': 'No government contract data found for this contact'})
+        return jsonify(summary)
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+# =============================================================================
+# BETTER BUSINESS BUREAU (BBB) ENRICHMENT
+# =============================================================================
+
+@app.route('/api/enrichment/bbb/enrich', methods=['POST'])
+def enrich_bbb():
+    """Enrich contacts with Better Business Bureau ratings and data"""
+    from app.services.bbb import enrich_batch_bbb
+
+    try:
+        data = request.get_json() or {}
+        limit = min(data.get('limit', 10), 50)
+
+        contacts = Contact.query.filter(
+            Contact.company_name.isnot(None),
+            Contact.is_deleted == False
+        ).limit(limit).all()
+
+        if not contacts:
+            return jsonify({'message': 'No contacts to enrich', 'processed': 0})
+
+        results = enrich_batch_bbb(contacts, db, delay_between_calls=2.0)
+        return jsonify(results)
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/enrichment/bbb/contact/<contact_id>', methods=['POST'])
+def enrich_single_bbb(contact_id):
+    """Enrich a single contact with BBB data"""
+    from app.services.bbb import enrich_contact_bbb
+
+    try:
+        contact = Contact.query.get(contact_id)
+        if not contact:
+            return jsonify({'error': 'Contact not found'}), 404
+
+        result = enrich_contact_bbb(contact, db)
+        return jsonify(result)
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/enrichment/bbb/summary/<contact_id>')
+def get_bbb_summary(contact_id):
+    """Get BBB summary for a contact"""
+    from app.services.bbb import get_bbb_summary as bbb_summary
+
+    try:
+        summary = bbb_summary(contact_id, db)
+        if not summary:
+            return jsonify({'message': 'No BBB data found for this contact'})
+        return jsonify(summary)
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+# =============================================================================
+# COMBINED ENRICHMENT STATUS
+# =============================================================================
+
+@app.route('/api/enrichment/sources')
+def get_enrichment_sources():
+    """Get status of all enrichment data sources and their configuration"""
+    return jsonify({
+        'sources': {
+            'perplexity': {
+                'name': 'Perplexity AI (Web Research)',
+                'configured': bool(os.environ.get('PERPLEXITY_API_KEY')),
+                'endpoint': '/api/enrichment/enrich',
+                'data_types': ['firmographics', 'company_info', 'web_presence']
+            },
+            'google_places': {
+                'name': 'Google Places API',
+                'configured': bool(os.environ.get('GOOGLE_PLACES_API_KEY')),
+                'endpoint': '/api/enrichment/google-places/enrich',
+                'data_types': ['ratings', 'reviews', 'business_status', 'opening_hours']
+            },
+            'newsapi': {
+                'name': 'NewsAPI',
+                'configured': bool(os.environ.get('NEWS_API_KEY')),
+                'endpoint': '/api/enrichment/news/enrich',
+                'data_types': ['news_mentions', 'trigger_events', 'press_coverage']
+            },
+            'usaspending': {
+                'name': 'USASpending.gov (Federal Contracts)',
+                'configured': True,  # No API key required
+                'endpoint': '/api/enrichment/government-contracts/enrich',
+                'data_types': ['federal_contracts', 'contract_awards', 'government_spending']
+            },
+            'bbb': {
+                'name': 'Better Business Bureau',
+                'configured': True,  # Uses web scraping, no API key
+                'endpoint': '/api/enrichment/bbb/enrich',
+                'data_types': ['bbb_rating', 'accreditation', 'complaints', 'customer_reviews']
+            }
+        },
+        'configured_count': sum([
+            bool(os.environ.get('PERPLEXITY_API_KEY')),
+            bool(os.environ.get('GOOGLE_PLACES_API_KEY')),
+            bool(os.environ.get('NEWS_API_KEY')),
+            True,  # USASpending
+            True   # BBB
+        ])
+    })
 
 with app.app_context():
     db.create_all()

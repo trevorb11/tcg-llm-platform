@@ -735,6 +735,12 @@ class IndustryData(db.Model):
     yelp_rating = db.Column(db.Numeric(3, 2))
     yelp_review_count = db.Column(db.Integer)
     google_rating = db.Column(db.Numeric(3, 2))
+    google_review_count = db.Column(db.Integer)
+
+    # BBB Data
+    bbb_rating = db.Column(db.String(10))  # A+, A, A-, B+, etc.
+    bbb_accredited = db.Column(db.Boolean)
+    bbb_complaint_count = db.Column(db.Integer)
 
     # Raw Data
     raw_industry_data = db.Column(JSONB)
@@ -745,6 +751,7 @@ class IndustryData(db.Model):
 
     def to_dict(self):
         return {
+            'data_source': self.data_source,
             'industry_category': self.industry_category,
             'license_number': self.license_number,
             'license_status': self.license_status,
@@ -753,7 +760,15 @@ class IndustryData(db.Model):
             'fleet_size': self.fleet_size,
             'safety_rating': self.safety_rating,
             'contractor_class': self.contractor_class,
-            'bonding_capacity': float(self.bonding_capacity) if self.bonding_capacity else None
+            'bonding_capacity': float(self.bonding_capacity) if self.bonding_capacity else None,
+            'google_rating': float(self.google_rating) if self.google_rating else None,
+            'google_review_count': self.google_review_count,
+            'yelp_rating': float(self.yelp_rating) if self.yelp_rating else None,
+            'yelp_review_count': self.yelp_review_count,
+            'bbb_rating': self.bbb_rating,
+            'bbb_accredited': self.bbb_accredited,
+            'bbb_complaint_count': self.bbb_complaint_count,
+            'data_retrieved_at': self.data_retrieved_at.isoformat() if self.data_retrieved_at else None
         }
 
 
