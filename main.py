@@ -1,8 +1,13 @@
 import os
 import threading
 import time
+import logging
 from flask import Flask, jsonify, render_template_string, request
 from app.models import db, Contact, Segment, Campaign, User, Firmographic
+
+# Configure logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 enrichment_status = {
     'running': False,
@@ -20,6 +25,11 @@ app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'dev-secret-key')
 
 db.init_app(app)
+
+# Register Blueprints for GHL Proxy and AI Leads
+from app.routes import ghl_proxy, ai_leads
+app.register_blueprint(ghl_proxy)
+app.register_blueprint(ai_leads)
 
 @app.route('/')
 def index():
@@ -190,11 +200,42 @@ def index():
             
             <div class="api-section">
                 <h2>API Endpoints</h2>
+
+                <h3 style="color: #a855f7; margin: 20px 0 10px;">Core APIs</h3>
                 <div class="api-endpoints">
                     <div class="endpoint">GET /api/health</div>
                     <div class="endpoint">GET /api/contacts</div>
                     <div class="endpoint">GET /api/segments</div>
                     <div class="endpoint">GET /api/campaigns</div>
+                </div>
+
+                <h3 style="color: #00d9ff; margin: 20px 0 10px;">GHL Proxy APIs</h3>
+                <div class="api-endpoints">
+                    <div class="endpoint">GET /api/ghl/status</div>
+                    <div class="endpoint">GET /api/ghl/contacts</div>
+                    <div class="endpoint">POST /api/ghl/contacts</div>
+                    <div class="endpoint">GET /api/ghl/conversations</div>
+                    <div class="endpoint">POST /api/ghl/messages/sms</div>
+                    <div class="endpoint">POST /api/ghl/messages/email</div>
+                    <div class="endpoint">GET /api/ghl/opportunities</div>
+                    <div class="endpoint">GET /api/ghl/pipelines</div>
+                    <div class="endpoint">GET /api/ghl/calendars</div>
+                    <div class="endpoint">GET /api/ghl/workflows</div>
+                    <div class="endpoint">POST /api/ghl/sync/full</div>
+                    <div class="endpoint">POST /api/ghl/webhooks</div>
+                </div>
+
+                <h3 style="color: #10b981; margin: 20px 0 10px;">AI Lead Intelligence APIs</h3>
+                <div class="api-endpoints">
+                    <div class="endpoint">GET /api/ai/leads/hot</div>
+                    <div class="endpoint">GET /api/ai/leads/daily-priorities</div>
+                    <div class="endpoint">GET /api/ai/score/contact/:id</div>
+                    <div class="endpoint">POST /api/ai/score/batch</div>
+                    <div class="endpoint">GET /api/ai/analyze/contact/:id</div>
+                    <div class="endpoint">POST /api/ai/conversation/analyze</div>
+                    <div class="endpoint">GET /api/ai/generate/outreach/:id</div>
+                    <div class="endpoint">GET /api/ai/insights/dashboard</div>
+                    <div class="endpoint">GET /api/ai/insights/opportunities</div>
                 </div>
             </div>
         </div>
